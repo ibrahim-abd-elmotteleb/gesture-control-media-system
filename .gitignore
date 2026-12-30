@@ -49,3 +49,10 @@ Desktop.ini
 *.zip
 *.pdf
 *.docx
+
+# Downloaded on the first run
+models/
+
+# Tools
+.pytest_cache/
+.ruff_cache/

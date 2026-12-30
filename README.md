@@ -1,70 +1,69 @@
-# Vision-Based Gesture Control and Authentication System
+# Gesture media control
 
-This project is a Python application that uses a webcam to authenticate users, analyze facial expressions, and control media playback or presentation slides using hand gestures. It is built on top of Gradio, MediaPipe, and face_recognition.
+Control music and slides with hand gestures through a webcam. The app stays locked until it sees a
+face you registered.
 
-## Features
+| Gesture | In-App Player | System Media | Presentation Slides |
+| --- | --- | --- | --- |
+| Index finger up | Play or pause | Play or pause | Space |
+| Peace sign | Previous song | Previous track | Previous slide |
+| Open palm | Next song | Next track | Next slide |
 
-* **Face Authentication**: The system remains locked until a registered user is detected. New users can be registered directly through the user interface.
-* **Expression Recognition**: Detects dominant facial expressions (such as happy, neutral, or sad) using DeepFace.
-* **Gesture Mapping**:
-  * **Index Up**: Play / Pause
-  * **Peace**: Previous Track / Slide
-  * **Open Palm**: Next Track / Slide
-* **Control Modes**:
-  * **In-App Player**: Controls the built-in Gradio audio player.
-  * **System Media**: Simulates physical media keys to control external players like Spotify or YouTube.
-  * **Presentation Slides**: Simulates keyboard inputs (Space, Left, Right) to navigate slides.
+## How it works
 
-## Prerequisites
+1. **Unlock:** DeepFace compares the camera picture with the registered faces.
+2. **Find the hand:** MediaPipe marks 21 points on the hand.
+3. **Name the gesture:** the app checks which fingertips are above their middle joints.
+4. **Act:** it controls the built-in player, or presses a media or arrow key for another app. A pause
+   of 2.5 seconds between commands prevents accidental repeats.
 
-Before installing, ensure your system meets the requirements for compiling the face recognition dependencies:
+DeepFace also estimates the facial expression and shows it in the status line. It does not control
+anything.
 
-* **Windows**: Install [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) and select the "Desktop development with C++" workload.
-* **macOS**: Install Xcode command line tools:
-  ```bash
-  xcode-select --install
-  ```
-* **Linux**: Install the required build libraries:
-  ```bash
-  sudo apt-get install build-essential cmake libopenblas-dev liblapack-dev libx11-dev
-  ```
+Faces stay in memory and are forgotten when the app closes. Pictures are not saved or sent anywhere.
 
-## Installation
+## Run it
 
-1. Clone this repository:
-   ```bash
-   git clone https://github.com/ibrahim-abd-elmotteleb/gesture-control-media-system.git
-   cd gesture-control-media-system
-   ```
+You need a webcam and Python 3.11 to 3.13. On Linux, also install `playerctl` and `xdotool` to control
+other apps.
 
-2. Set up and activate a virtual environment:
-   ```bash
-   python -m venv venv
-   # On Windows:
-   .\venv\Scripts\activate
-   # On macOS/Linux:
-   source venv/bin/activate
-   ```
-
-3. Install the dependencies:
-   ```bash
-   pip install --upgrade pip
-   pip install -r requirements.txt
-   ```
-
-## Running the Application
-
-Start the server:
 ```bash
+git clone https://github.com/ibrahim-abd-elmotteleb/gesture-control-media-system.git
+cd gesture-control-media-system
+python -m venv venv
+venv\Scripts\activate          # macOS/Linux: source venv/bin/activate
+pip install -r requirements.txt
 python gesture_media_app.py
 ```
 
-Once running, open your browser and navigate to `http://127.0.0.1:7860`.
+Open http://127.0.0.1:7860 and register a photo of your face. Then turn on the camera and press
+**Record** to start. The first run downloads the hand, face and expression models.
 
-## Audio Configuration
+To use the built-in player, put MP3 files in the `songs` folder before you start the app.
 
-The application includes sample track titles. To make the in-app player work with your local files, edit `SONGS_WITH_PATHS` in `gesture_media_app.py` to point to valid MP3 file paths on your machine.
+## Test it
+
+The gesture rules have tests that need no camera or large packages.
+
+```bash
+pip install pytest
+pytest
+```
+
+## Files
+
+| File | Contents |
+| --- | --- |
+| `gesture_media_app.py` | Web page, face check and camera handling |
+| `gestures.py` | Gesture rules |
+| `media_keys.py` | Key presses on Windows, macOS and Linux |
+
+## Limits
+
+- The hand must be upright, because the rules compare heights.
+- The face check is for convenience, not security. A photo of a registered person can unlock it, and
+  so can about 1 in 250 strangers, measured on low-resolution photos of 40 people.
 
 ## License
 
-This project is licensed under the MIT License - see the LICENSE file for details.
+[MIT](LICENSE)

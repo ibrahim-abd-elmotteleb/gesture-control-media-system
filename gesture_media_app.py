@@ -1,556 +1,297 @@
-# gesture_control_system_fixed_v2.py
-# FIXED: Solid hand gesture control for in-app music player.
-# Key fixes:
-#   1. JS play/pause uses a more robust audio element finder (polls DOM).
-#   2. Gesture routing is clean — INDEX_UP never hits handle_track_change_gesture.
-#   3. Emotion state update is thread-safe (uses a module-level dict, not deepcopy).
-#   4. Frame processing is throttled to avoid MediaPipe queue lag.
-#   5. Cooldown is tracked in a module-level dict (not inside deepcopy'd state).
+"""Control music and slides with hand gestures, after a face check.
 
-# ##############################################################################
-# 1. IMPORTS
-# ##############################################################################
-import gradio as gr
-import cv2
-import numpy as np
-import time
+Start it with:  python gesture_media_app.py
+"""
+
 import threading
-import platform
-import os
-import copy
+import time
+import urllib.request
+from pathlib import Path
 
-import face_recognition
+import cv2
+import gradio as gr
 import mediapipe as mp
+import numpy as np
+from deepface import DeepFace
+from deepface.modules.verification import find_cosine_distance
+from mediapipe.tasks.python import BaseOptions, vision
 
-print("Core libraries loaded.")
+import media_keys
+from gestures import key_for, next_track, recognize_gesture
 
-try:
-    from deepface import DeepFace
-    HAS_DEEPFACE = True
-    print("SUCCESS: DeepFace loaded.")
-except Exception as e:
-    HAS_DEEPFACE = False
-    print(f"WARNING: DeepFace not available: {e}")
-
-IS_WINDOWS = platform.system() == "Windows"
-IS_LINUX   = platform.system() == "Linux"
-IS_MAC     = platform.system() == "Darwin"
-
-if IS_WINDOWS:
-    import ctypes
-elif IS_MAC:
-    import subprocess
-
-import mediapipe.python.solutions.hands         as mp_hands
-import mediapipe.python.solutions.drawing_utils as mp_drawing
-
-# ##############################################################################
-# 2. CONFIGURATION
-# ##############################################################################
-COMMAND_COOLDOWN          = 2.5   # seconds between gesture commands
-EMOTION_ANALYSIS_INTERVAL = 3.0
-COMMAND_EXECUTION_DELAY   = 2.0   # for system-mode key delay
-FRAME_PROCESS_INTERVAL    = 0.08  # ~12 fps for gesture processing (reduces lag)
-
-SONGS_WITH_PATHS = [
-    {"title": "Billie Jean - Michael Jackson",
-     "path": r"D:\moaazaldakar\projects\nlp projects\project2\songs\Billie Jean.mp3"},
-     {"title": "Careless Whisper - George Michael",
-     "path": r"D:\moaazaldakar\projects\nlp projects\project2\songs\Careless Whisper.mp3"},
-    {"title": "Going Under - Evanescence",
-     "path": r"D:\moaazaldakar\projects\nlp projects\project2\songs\Evanescence - Going Under (Remastered 2023) - Official Visualizer.mp3"},
-    {"title": "New Divide - Linkin Park",
-     "path": r"D:\moaazaldakar\projects\nlp projects\project2\songs\New Divide (Official Music Video) [4K Upgrade] - Linkin Park.mp3"},
-    {"title": "A Lonely Night - The Weeknd",
-     "path": r"D:\moaazaldakar\projects\nlp projects\project2\songs\The Weeknd - A Lonely Night (Audio).mp3"},
-]
-
-SONG_PLAYLIST = [s for s in SONGS_WITH_PATHS if os.path.exists(s["path"])]
-if len(SONG_PLAYLIST) != len(SONGS_WITH_PATHS):
-    print("WARNING: Some song files were not found. Check paths.")
-if not SONG_PLAYLIST:
-    print("ERROR: No valid song paths found. In-app player disabled.")
-SONG_TITLES = [s["title"] for s in SONG_PLAYLIST]
-
-# MediaPipe — single instance
-hands_model = mp_hands.Hands(
-    min_detection_confidence=0.7,
-    min_tracking_confidence=0.7,
-    max_num_hands=1
+FOLDER = Path(__file__).parent
+SONGS = sorted((FOLDER / "songs").glob("*.mp3"))
+HAND_MODEL = FOLDER / "models" / "hand_landmarker.task"
+HAND_MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+    "hand_landmarker/float16/1/hand_landmarker.task"
 )
 
-# ##############################################################################
-# 3. MODULE-LEVEL MUTABLE STATE
-#    (avoids deepcopy race conditions with threading)
-# ##############################################################################
-authorized_users: dict = {}   # name -> face encoding
+FRAME_INTERVAL = 0.08  # seconds between processed frames, about 12 per second
+COMMAND_COOLDOWN = 2.5  # seconds between two commands
+KEY_DELAY = 2.0  # time to switch to the window that should receive the key
+EXPRESSION_INTERVAL = 3.0
+FACE_MODEL, FACE_DETECTOR = "SFace", "yunet"
+# Largest distance that counts as the same person. DeepFace suggests 0.593, but that accepted 15% of
+# strangers in a test with photos of 40 people. This accepted 0.4%.
+FACE_THRESHOLD = 0.40
+MIN_FACE_CONFIDENCE = 0.8
 
-# Per-session state that must survive threads — keyed by a session id
-# For simplicity with Gradio's single-user typical use, we use a single dict.
-_shared = {
-    "authorized_user_name": None,
-    "last_command_time": 0.0,
-    "last_command": "None",
-    "emotion_last_check": 0.0,
-    "current_emotion": "N/A",
-    "current_track_index": 0,
-    "last_frame_process_time": 0.0,
+LOCKED = "Locked. Show a registered face to unlock."
+GREEN, RED, YELLOW = (0, 200, 0), (220, 0, 0), (255, 200, 0)
+PALM = [(0, 1), (0, 5), (5, 9), (9, 13), (13, 17), (0, 17)]
+FINGER_BONES = [
+    (joint, joint + 1) for first in (1, 5, 9, 13, 17) for joint in range(first, first + 3)
+]
+
+# The app controls the computer it runs on, so it has one user and one shared state.
+faces = {}  # name -> face encoding, kept in memory only
+state = {
+    "user": None,
+    "expression": "unknown",
+    "command": "none",
+    "track": 0,
+    "last_frame": 0.0,
+    "last_command": 0.0,
+    "last_expression": 0.0,
 }
 
-def _state_snapshot() -> dict:
-    """Return a copy of _shared for Gradio state (so UI can read it)."""
-    return dict(_shared)
 
-# ##############################################################################
-# 4. MEDIA KEY EXECUTION (cross-platform, used only for system modes)
-# ##############################################################################
-def _send_media_key_windows(vk_code: int):
-    KEYEVENTF_KEYUP = 0x0002
-    ctypes.windll.user32.keybd_event(vk_code, 0, 0, 0)
-    time.sleep(0.05)
-    ctypes.windll.user32.keybd_event(vk_code, 0, KEYEVENTF_KEYUP, 0)
+def load_hand_model() -> vision.HandLandmarker:
+    if not HAND_MODEL.exists():
+        print("Downloading the hand model (8 MB)...")
+        HAND_MODEL.parent.mkdir(exist_ok=True)
+        partial = HAND_MODEL.with_suffix(".part")
+        urllib.request.urlretrieve(HAND_MODEL_URL, partial)
+        partial.replace(HAND_MODEL)
+    options = vision.HandLandmarkerOptions(
+        base_options=BaseOptions(model_asset_buffer=HAND_MODEL.read_bytes()),
+        num_hands=1,
+        min_hand_detection_confidence=0.7,
+        min_tracking_confidence=0.7,
+    )
+    return vision.HandLandmarker.create_from_options(options)
 
-def _send_media_key_linux(action: str):
-    import subprocess
-    playerctl_map = {
-        "playpause": ["playerctl", "play-pause"],
-        "nexttrack": ["playerctl", "next"],
-        "prevtrack": ["playerctl", "previous"],
-    }
-    xdotool_map = {
-        "playpause": "XF86AudioPlay", "nexttrack": "XF86AudioNext",
-        "prevtrack": "XF86AudioPrev", "space": "space",
-        "left": "Left", "right": "Right",
-    }
-    try:
-        if action in playerctl_map:
-            subprocess.run(playerctl_map[action], check=True, timeout=3)
-        else:
-            subprocess.run(["xdotool", "key", xdotool_map.get(action, action)], timeout=3)
-    except Exception as e:
-        print(f"Linux key send failed: {e}")
 
-def _send_media_key_mac(action: str):
-    key_map = {"playpause": 100, "nexttrack": 101, "prevtrack": 98,
-               "space": 49, "left": 123, "right": 124}
-    if (code := key_map.get(action)):
-        script = f'tell application "System Events" to key code {code}'
-        try:
-            subprocess.run(["osascript", "-e", script], timeout=3)
-        except Exception as e:
-            print(f"macOS key send failed: {e}")
+hand_model = load_hand_model()
 
-def send_key(action: str):
-    print(f"  -> Sending key: {action}")
-    if IS_WINDOWS:
-        vk_codes = {'playpause': 0xB3, 'nexttrack': 0xB0, 'prevtrack': 0xB1,
-                    'space': 0x20, 'left': 0x25, 'right': 0x27}
-        if (vk := vk_codes.get(action)):
-            _send_media_key_windows(vk)
-    elif IS_LINUX:
-        _send_media_key_linux(action)
-    elif IS_MAC:
-        _send_media_key_mac(action)
-    else:
-        import pyautogui
-        pyautogui.press(action)
 
-def delayed_command_execution(gesture: str, mode: str):
-    print(f"[Thread] Gesture '{gesture}' queued. Sending in {COMMAND_EXECUTION_DELAY}s ...")
-    time.sleep(COMMAND_EXECUTION_DELAY)
-    media_map        = {"INDEX_UP": "playpause", "PEACE": "prevtrack", "OPEN_PALM": "nexttrack"}
-    presentation_map = {"INDEX_UP": "space",     "PEACE": "left",      "OPEN_PALM": "right"}
-    key_map = media_map if mode == "System Media" else presentation_map
-    if (action := key_map.get(gesture)):
-        send_key(action)
-        print(f"[Thread] Done - '{action}' sent.")
+def find_faces(picture) -> list[tuple[list[float], dict]]:
+    """Return the encoding and position of each face. DeepFace expects blue-green-red pictures."""
+    results = DeepFace.represent(
+        cv2.cvtColor(picture, cv2.COLOR_RGB2BGR),
+        model_name=FACE_MODEL,
+        detector_backend=FACE_DETECTOR,
+        enforce_detection=False,  # an empty picture gives no faces instead of an error
+    )
+    return [
+        (face["embedding"], face["facial_area"])
+        for face in results
+        if face["face_confidence"] >= MIN_FACE_CONFIDENCE
+    ]
 
-# ##############################################################################
-# 5. GESTURE RECOGNITION
-# ##############################################################################
-def recognize_gesture(hand_landmarks) -> str | None:
-    """Returns 'INDEX_UP', 'PEACE', 'OPEN_PALM', 'FIST', or None."""
-    lm = hand_landmarks.landmark
 
-    def finger_up(tip_id, pip_id) -> bool:
-        return lm[tip_id].y < lm[pip_id].y
+def match_face(encoding) -> str | None:
+    """Name the registered person closest to this face, if close enough."""
+    distances = {name: find_cosine_distance(known, encoding) for name, known in faces.items()}
+    closest = min(distances, key=distances.get, default=None)
+    return closest if closest and distances[closest] <= FACE_THRESHOLD else None
 
-    index  = finger_up(mp_hands.HandLandmark.INDEX_FINGER_TIP,  mp_hands.HandLandmark.INDEX_FINGER_PIP)
-    middle = finger_up(mp_hands.HandLandmark.MIDDLE_FINGER_TIP, mp_hands.HandLandmark.MIDDLE_FINGER_PIP)
-    ring   = finger_up(mp_hands.HandLandmark.RING_FINGER_TIP,   mp_hands.HandLandmark.RING_FINGER_PIP)
-    pinky  = finger_up(mp_hands.HandLandmark.PINKY_TIP,         mp_hands.HandLandmark.PINKY_PIP)
 
-    if index and not middle and not ring and not pinky:   return "INDEX_UP"   # ☝️ Play/Pause
-    if index and middle and not ring and not pinky:       return "PEACE"      # ✌️ Prev
-    if all([index, middle, ring, pinky]):                 return "OPEN_PALM"  # 🖐️ Next
-    if not any([index, middle, ring, pinky]):             return "FIST"       # ✊ (no action)
-    return None
+def register_face(photo, name):
+    name = (name or "").strip()
+    if photo is None or not name:
+        return "Add both a photo and a name."
+    found = find_faces(photo)
+    if len(found) != 1:
+        return f"The photo must show exactly one face. This one shows {len(found)}."
+    faces[name] = found[0][0]
+    return f"Registered: {', '.join(faces)}"
 
-# ##############################################################################
-# 6. FACE REGISTRATION
-# ##############################################################################
-def register_user(image_file, name: str):
-    if image_file is None or not name or not name.strip():
-        return "Error: Please provide both an image and a name.", gr.update()
-    name = name.strip()
-    try:
-        locations = face_recognition.face_locations(image_file)
-        if not locations:
-            return f"Error: No face detected for '{name}'.", gr.update()
-        encoding = face_recognition.face_encodings(image_file, locations)[0]
-        authorized_users[name] = encoding
-        user_list = ", ".join(authorized_users.keys())
-        print(f"Registered '{name}'. All users: {user_list}")
-        return (
-            f"✅ Registered '{name}'. Authorized: [{user_list}]",
-            gr.update(value=f"Authorized Users: {len(authorized_users)}")
-        )
-    except Exception as e:
-        return f"Error: {e}", gr.update()
 
-# ##############################################################################
-# 7. EMOTION (thread-safe — writes directly to _shared)
-# ##############################################################################
-def _run_emotion(face_crop_bgr):
-    try:
-        result = DeepFace.analyze(
-            face_crop_bgr, actions=["emotion"],
-            enforce_detection=False, silent=True
-        )[0]["dominant_emotion"].capitalize()
-        _shared["current_emotion"] = result
-    except Exception as e:
-        _shared["current_emotion"] = "Error"
-        print(f"[Emotion] {e}")
+def lock():
+    state.update(user=None, command="none", expression="unknown")
+    return LOCKED
 
-# ##############################################################################
-# 8. FRAME PROCESSING
-#    Returns: (processed_frame, state_snapshot, status_text, command_trigger)
-#    command_trigger values:
-#      ""          — nothing happened
-#      "INDEX_UP"  — play/pause (handled by JS, no Python track change needed)
-#      "PEACE"     — previous track
-#      "OPEN_PALM" — next track
-# ##############################################################################
-def process_frame(frame, mode: str, _state_ignored: dict):
-    """
-    We ignore the Gradio state argument and use _shared directly for
-    thread-safety. We still return a snapshot so Gradio has something to store.
-    """
-    if frame is None:
-        return None, _state_snapshot(), "⏳ Waiting for camera...", ""
 
-    # --- Throttle frame rate to avoid MediaPipe lag ---
-    now = time.time()
-    if now - _shared["last_frame_process_time"] < FRAME_PROCESS_INTERVAL:
-        # Return last output quickly without processing
-        status = (
-            f"✅ {_shared['authorized_user_name']} | "
-            f"Emotion: {_shared['current_emotion']} | "
-            f"Last cmd: {_shared['last_command']}"
-            if _shared["authorized_user_name"]
-            else "🔒 System Locked — show your face to unlock."
-        )
-        return frame, _state_snapshot(), status, ""
-    _shared["last_frame_process_time"] = now
-
-    command_trigger = ""
-
-    frame_rgb = cv2.flip(frame, 1)
-    frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
-    status_message = "🔒 System Locked — show your face to unlock."
-
-    # ---- LOCKED: try to recognise a face ----
-    if _shared["authorized_user_name"] is None:
-        face_locations = face_recognition.face_locations(frame_rgb)
-        face_encodings = face_recognition.face_encodings(frame_rgb, face_locations)
-
-        for (top, right, bottom, left), enc in zip(face_locations, face_encodings):
-            matched_name = None
-            if authorized_users:
-                matches = face_recognition.compare_faces(
-                    list(authorized_users.values()), enc, tolerance=0.5
-                )
-                if True in matches:
-                    matched_name = list(authorized_users.keys())[matches.index(True)]
-
-            color = (0, 255, 0) if matched_name else (0, 0, 255)
-            label = matched_name or "Unknown"
-            if matched_name:
-                _shared["authorized_user_name"] = matched_name
-                print(f"Authorized: {matched_name}")
-
-            cv2.rectangle(frame_bgr, (left, top), (right, bottom), color, 2)
-            cv2.putText(frame_bgr, label, (left, top - 10),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
-
-        status_message = (
-            f"✅ Authorized: {_shared['authorized_user_name']}"
-            if _shared["authorized_user_name"]
-            else "🔒 Locked — no authorised face detected."
-        )
-
-    # ---- UNLOCKED: hand gesture detection ----
-    else:
-        user_name = _shared["authorized_user_name"]
-
-        # Emotion analysis in background thread
-        if HAS_DEEPFACE and (now - _shared["emotion_last_check"] > EMOTION_ANALYSIS_INTERVAL):
-            _shared["emotion_last_check"] = now
-            face_locs = face_recognition.face_locations(frame_rgb)
-            if face_locs:
-                top, right, bottom, left = face_locs[0]
-                face_crop = frame_bgr[top:bottom, left:right]
-                if face_crop.size > 0:
-                    threading.Thread(target=_run_emotion, args=(face_crop.copy(),), daemon=True).start()
-
-        # Hand detection
-        mp_results = hands_model.process(frame_rgb)
-        if mp_results.multi_hand_landmarks:
-            hand_lm = mp_results.multi_hand_landmarks[0]
-            mp_drawing.draw_landmarks(frame_bgr, hand_lm, mp_hands.HAND_CONNECTIONS)
-            gesture = recognize_gesture(hand_lm)
-
-            if gesture:
-                # Draw gesture label prominently
-                cv2.putText(frame_bgr, gesture, (50, 80),
-                            cv2.FONT_HERSHEY_SIMPLEX, 1.8, (0, 200, 255), 3)
-
-                # Cooldown check (thread-safe — single float write is atomic in CPython)
-                if now - _shared["last_command_time"] > COMMAND_COOLDOWN:
-                    _shared["last_command_time"] = now
-
-                    if mode == "In-App Player":
-                        # INDEX_UP → play/pause via JS
-                        # PEACE / OPEN_PALM → track change via Python
-                        _shared["last_command"] = f"{gesture} ▶ 🎵"
-                        command_trigger = gesture   # e.g. "INDEX_UP", "PEACE", "OPEN_PALM"
-                        print(f"[Gesture] In-App command: {gesture}")
-                    else:
-                        # System / Presentation mode — fire in background thread
-                        threading.Thread(
-                            target=delayed_command_execution,
-                            args=(gesture, mode),
-                            daemon=True
-                        ).start()
-                        _shared["last_command"] = f"{gesture} → sending in {int(COMMAND_EXECUTION_DELAY)}s"
-                else:
-                    remaining = COMMAND_COOLDOWN - (now - _shared["last_command_time"])
-                    cv2.putText(frame_bgr, f"Cooldown: {remaining:.1f}s", (50, 130),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 140, 255), 2)
-
-        emotion_text = _shared["current_emotion"]
-        last_cmd     = _shared["last_command"]
-        status_message = f"✅ {user_name} | Emotion: {emotion_text} | Last cmd: {last_cmd}"
-
-    # Status overlay at bottom
-    cv2.putText(frame_bgr, status_message, (10, frame_bgr.shape[0] - 15),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
-
-    frame_out = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
-    return frame_out, _state_snapshot(), status_message, command_trigger
-
-# ##############################################################################
-# 9. PLAYER CONTROL
-# ##############################################################################
-def reset_authorization(_state_ignored: dict):
-    _shared["authorized_user_name"] = None
-    _shared["last_command"] = "None"
-    _shared["current_emotion"] = "N/A"
-    print("Authorization reset - system locked.")
-    return _state_snapshot(), "🔒 System locked. Show your face to unlock."
-
-def change_song_on_select(selected_title: str, _state_ignored: dict):
-    if not selected_title or selected_title not in SONG_TITLES:
-        return gr.update(), _state_snapshot()
-    new_index = SONG_TITLES.index(selected_title)
-    _shared["current_track_index"] = new_index
-    new_path = SONG_PLAYLIST[new_index]["path"]
-    print(f"Player: Selected '{selected_title}'")
-    return gr.update(value=new_path, label=selected_title, autoplay=True), _state_snapshot()
-
-def handle_gesture_command(command: str, _state_ignored: dict):
-    """
-    Called when command_trigger changes.
-    Handles ONLY track changes (PEACE = prev, OPEN_PALM = next).
-    INDEX_UP (play/pause) is handled entirely in JS — we just pass it through.
-    Returns: (audio_update, state_snapshot, song_selector_update)
-    """
-    if not command or command == "INDEX_UP":
-        # Play/pause is JS-only — nothing for Python to do
-        return gr.update(), _state_snapshot(), gr.update()
-
-    if not SONG_PLAYLIST:
-        return gr.update(), _state_snapshot(), gr.update()
-
-    if command == "OPEN_PALM":
-        delta = 1
-    elif command == "PEACE":
-        delta = -1
-    else:
-        return gr.update(), _state_snapshot(), gr.update()
-
-    new_index = (_shared["current_track_index"] + delta) % len(SONG_PLAYLIST)
-    _shared["current_track_index"] = new_index
-    new_song = SONG_PLAYLIST[new_index]
-    print(f"Player: Gesture '{command}' -> '{new_song['title']}'")
+def status() -> str:
+    if state["user"] is None:
+        return LOCKED
     return (
-        gr.update(value=new_song["path"], label=new_song["title"], autoplay=True),
-        _state_snapshot(),
-        gr.update(value=new_song["title"])
+        f"Unlocked by {state['user']}. "
+        f"Expression: {state['expression']}. Last command: {state['command']}."
     )
 
-# ##############################################################################
-# 10. JS: PLAY / PAUSE
-#     Robust finder: tries elem_id wrapper, then scans all <audio> tags.
-#     Stamped with gesture name so change fires even on repeated INDEX_UP.
-# ##############################################################################
-js_play_pause = """
-function(command) {
-    if (!command || !command.startsWith("INDEX_UP")) return command;
 
-    function toggle() {
-        var wrapper = document.getElementById('audio-player');
-        if (!wrapper) return false;
-        
-        var btn = wrapper.querySelector('.play-pause-button');
-        if (btn) {
-            btn.click();
-            console.log('[GestureCtrl] Play/Pause toggled via UI click');
-            return true;
-        }
-        return false;
-    }
+def unlock(frame) -> None:
+    """Look for a registered face, and mark every face in the picture."""
+    for encoding, area in find_faces(frame):
+        name = match_face(encoding)
+        if name:
+            state["user"] = name
+        left, top = area["x"], area["y"]
+        color = GREEN if name else RED
+        cv2.rectangle(frame, (left, top), (left + area["w"], top + area["h"]), color, 2)
+        write(frame, name or "Unknown", (left, top - 10), color)
 
-    // Retry up to 5 times with 200ms gap in case DOM isn't ready
-    var tries = 0;
-    function attempt() {
-        if (!toggle() && tries++ < 5) setTimeout(attempt, 200);
+
+def dominant_expression(picture) -> str:
+    result = DeepFace.analyze(
+        cv2.cvtColor(picture, cv2.COLOR_RGB2BGR),
+        actions=["emotion"],
+        detector_backend=FACE_DETECTOR,
+        enforce_detection=False,
+        silent=True,
+    )
+    return result[0]["dominant_emotion"]
+
+
+def read_expression(frame) -> None:
+    try:
+        state["expression"] = dominant_expression(frame)
+    except Exception as error:
+        state["expression"] = "unknown"
+        print(f"Expression recognition failed: {error}")
+
+
+def load_face_models() -> None:
+    """Load the models before the camera starts. The first run downloads them."""
+    print("Loading the face models...")
+    empty = np.zeros((224, 224, 3), np.uint8)
+    find_faces(empty)
+    dominant_expression(empty)
+
+
+def press_later(key: str) -> None:
+    time.sleep(KEY_DELAY)
+    try:
+        media_keys.press(key)
+    except Exception as error:
+        print(f"Could not press {key}: {error}")
+
+
+def find_gesture(frame) -> str | None:
+    result = hand_model.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=frame.copy()))
+    if not result.hand_landmarks:
+        return None
+    hand = result.hand_landmarks[0]
+    height, width = frame.shape[:2]
+    points = [(int(point.x * width), int(point.y * height)) for point in hand]
+    for start, end in PALM + FINGER_BONES:
+        cv2.line(frame, points[start], points[end], GREEN, 2)
+    return recognize_gesture(hand)
+
+
+def write(frame, text, position, color) -> None:
+    cv2.putText(frame, text, position, cv2.FONT_HERSHEY_SIMPLEX, 0.9, color, 2, cv2.LINE_AA)
+
+
+def process_frame(frame, mode):
+    """Handle one camera picture. Returns the marked picture, the status and a player command."""
+    now = time.time()
+    if frame is None or now - state["last_frame"] < FRAME_INTERVAL:
+        return gr.skip(), gr.skip(), gr.skip()
+    state["last_frame"] = now
+    frame = cv2.flip(frame, 1).copy()  # mirror the picture, as people expect
+
+    if state["user"] is None:
+        unlock(frame)
+        return frame, status(), ""
+
+    if now - state["last_expression"] > EXPRESSION_INTERVAL:
+        state["last_expression"] = now
+        threading.Thread(target=read_expression, args=(frame.copy(),), daemon=True).start()
+
+    gesture = find_gesture(frame)
+    player_command = ""
+    if gesture:
+        write(frame, gesture, (30, 60), YELLOW)
+        ready = now - state["last_command"] > COMMAND_COOLDOWN
+        if ready and key_for(gesture, mode):
+            state.update(last_command=now, command=gesture)
+            if mode == "In-App Player":
+                player_command = gesture
+            else:
+                key = key_for(gesture, mode)
+                threading.Thread(target=press_later, args=(key,), daemon=True).start()
+    return frame, status(), player_command
+
+
+def change_track(gesture):
+    track = next_track(gesture, state["track"], len(SONGS))
+    return gr.skip() if track is None else SONGS[track].stem
+
+
+def choose_song(title):
+    state["track"] = [song.stem for song in SONGS].index(title)
+    return gr.Audio(value=str(SONGS[state["track"]]), label=title, autoplay=True)
+
+
+# Play and pause happen in the browser, where the music plays.
+TOGGLE_PLAY = """
+(gesture) => {
+    if (gesture === "INDEX_UP") {
+        document.querySelector("#player .play-pause-button")?.click();
     }
-    attempt();
-    return command;
 }
 """
 
-# ##############################################################################
-# 11. GRADIO UI
-# ##############################################################################
-GESTURE_HELP = """
-| Gesture | In-App Player | System Media | Presentation |
-|:---:|:---:|:---:|:---:|
-| ☝️ **INDEX UP** | ▶ / ⏸ Play/Pause | Play/Pause | Space |
-| ✌️ **PEACE** | ⏮ Prev Song | Prev Track | ◀ Prev Slide |
-| 🖐️ **OPEN PALM** | ⏭ Next Song | Next Track | ▶ Next Slide |
+HELP = """
+| Gesture | In-App Player | System Media | Presentation Slides |
+| --- | --- | --- | --- |
+| Index finger up | Play or pause | Play or pause | Space |
+| Peace sign | Previous song | Previous track | Previous slide |
+| Open palm | Next song | Next track | Next slide |
 """
 
-with gr.Blocks(title="Gesture Control System") as demo:
-
-    app_state = gr.State(_state_snapshot())
-
-    gr.Markdown("# 🖐️ Vision-Based Gesture Music Control")
+with gr.Blocks(title="Gesture media control") as demo:
     gr.Markdown(
-        f"> Show a gesture. Commands fire immediately in **In-App Player** mode. "
-        f"For system modes, you have **{int(COMMAND_EXECUTION_DELAY)}s** to click the target window.\n\n{GESTURE_HELP}"
+        "# Gesture media control\nRegister your face, turn on the camera, then use a gesture."
     )
-
     with gr.Row():
-        # ---- LEFT COLUMN: Register + Settings ----
         with gr.Column(scale=2):
-            gr.Markdown("### 1️⃣ Register & Settings")
-            with gr.Row():
-                user_image_upload = gr.Image(type="numpy", label="Upload face photo", height=150)
-                with gr.Column():
-                    user_name_input  = gr.Textbox(label="Your Name")
-                    register_button  = gr.Button("Register User", variant="primary")
-            registration_status = gr.Label(label="Registration Status")
-            auth_count_label    = gr.Label(label="Authorized Users: 0")
-            control_mode_dropdown = gr.Dropdown(
-                choices=["In-App Player", "System Media", "Presentation Slides"],
-                value="In-App Player", label="Control Mode"
+            photo = gr.Image(label="Your photo", height=220)
+            name = gr.Textbox(label="Your name")
+            register = gr.Button("Register face", variant="primary")
+            registered = gr.Textbox(label="Registered faces", interactive=False)
+            mode = gr.Dropdown(
+                ["In-App Player", "System Media", "Presentation Slides"],
+                value="In-App Player",
+                label="Control",
+                info=f"The last two press a key after {KEY_DELAY:.0f} seconds, "
+                "so you can switch to the other app.",
             )
-            reset_button        = gr.Button("🔒 Reset / Lock", variant="stop")
-            system_status_text  = gr.Textbox(label="System Status", interactive=False, value="Initialising...")
-
-            # Hidden trigger — value is the gesture string (e.g. "INDEX_UP", "PEACE", "OPEN_PALM")
-            command_trigger = gr.Textbox(visible=False, value="")
-
-        # ---- MIDDLE COLUMN: In-App Player ----
-        with gr.Column(scale=2, visible=bool(SONG_PLAYLIST)):
-            gr.Markdown("### 🎵 In-App Player")
-            song_selector = gr.Dropdown(
-                choices=SONG_TITLES,
-                value=SONG_TITLES[0] if SONG_TITLES else None,
-                label="Select Song"
-            )
-            audio_player = gr.Audio(
-                value=SONG_PLAYLIST[0]["path"] if SONG_PLAYLIST else None,
-                label=SONG_TITLES[0] if SONG_TITLES else "No songs found",
-                elem_id="audio-player",
-                # autoplay=False initially so browser doesn't block it
-            )
-            gr.Markdown(
-                "_Tip: Click play once manually so the browser grants audio permission, "
-                "then gestures will work._"
-            )
-
-        # ---- RIGHT COLUMN: Live View ----
+            lock_button = gr.Button("Lock")
         with gr.Column(scale=3):
-            gr.Markdown("### 📷 Live View")
-            with gr.Row():
-                live_input        = gr.Image(sources=["webcam"], streaming=True, label="Webcam Input")
-                processed_output  = gr.Image(label="Processed Output")
+            camera = gr.Image(sources=["webcam"], streaming=True, label="Camera")
+            marked = gr.Image(label="What the app sees", interactive=False)
+            status_box = gr.Textbox(LOCKED, label="Status", interactive=False)
+    if SONGS:
+        song = gr.Dropdown([path.stem for path in SONGS], value=SONGS[0].stem, label="Song")
+        player = gr.Audio(str(SONGS[0]), label=SONGS[0].stem, elem_id="player", interactive=False)
+        gr.Markdown("Press play once yourself, so the browser allows sound.")
+    else:
+        gr.Markdown("To use the in-app player, put MP3 files in the `songs` folder and restart.")
+    gr.Markdown(HELP)
+    command = gr.Textbox(visible="hidden")  # carries a gesture to the music player
 
-    # ---- EVENT WIRING ----
-    register_button.click(
-        register_user,
-        inputs=[user_image_upload, user_name_input],
-        outputs=[registration_status, auth_count_label]
-    )
-
-    reset_button.click(
-        reset_authorization,
-        inputs=[app_state],
-        outputs=[app_state, system_status_text]
-    )
-
-    live_input.stream(
+    register.click(register_face, [photo, name], registered)
+    lock_button.click(lock, None, status_box)
+    camera.stream(
         process_frame,
-        inputs=[live_input, control_mode_dropdown, app_state],
-        outputs=[processed_output, app_state, system_status_text, command_trigger]
+        [camera, mode],
+        [marked, status_box, command],
+        stream_every=0.1,
+        concurrency_limit=1,
+        show_progress="hidden",
     )
+    if SONGS:
+        command.change(change_track, command, song)
+        command.change(None, command, None, js=TOGGLE_PLAY)
+        song.change(choose_song, song, player)
 
-    song_selector.change(
-        change_song_on_select,
-        inputs=[song_selector, app_state],
-        outputs=[audio_player, app_state]
-    )
 
-    # Track-change gestures (PEACE / OPEN_PALM) — Python handles these
-    command_trigger.change(
-        handle_gesture_command,
-        inputs=[command_trigger, app_state],
-        outputs=[audio_player, app_state, song_selector]
-    )
-
-    # Play/Pause gesture (INDEX_UP) — JS handles this, no Python needed
-    command_trigger.change(
-        fn=None,
-        inputs=[command_trigger],
-        js=js_play_pause
-    )
-
-# ##############################################################################
-# 12. LAUNCH
-# ##############################################################################
 if __name__ == "__main__":
-    if not SONG_PLAYLIST:
-        print("\n" + "="*70)
-        print("!! ERROR: No songs were found at the specified paths.")
-        print("   In-app player will be disabled. Check paths in SONGS_WITH_PATHS.")
-        print("="*70 + "\n")
-    try:
-        import pyautogui
-        pyautogui.FAILSAFE = False
-    except ImportError:
-        pass
-    print("\nLaunching Gesture Control System v2 ...")
-    demo.launch(debug=True, theme=gr.themes.Soft())
+    load_face_models()
+    with hand_model:
+        demo.launch()
